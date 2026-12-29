@@ -5,22 +5,26 @@ from __future__ import annotations
 import logging
 import mimetypes
 import os
+import platform
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import uuid
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
-from .config import settings
+from .config import BASE_DIR, settings
 from .security import URLValidationError, validate_url
 
 logger = logging.getLogger("downldr.downloader")
 
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _TEMP_SUFFIXES = (".part", ".ytdl", ".temp", ".tmp")
+_BUNDLED_QJS = BASE_DIR / "bin" / "qjs-linux-x86_64"
 
 
 class DownloadError(Exception):
@@ -39,6 +43,76 @@ class PreparedDownload:
     filename: str
     media_type: str
     size_bytes: int
+
+
+def _ensure_executable(path: Path) -> str | None:
+    """Return an executable path, copying to /tmp if the bundle lost exec bits."""
+    try:
+        if not path.is_file():
+            return None
+        if os.access(path, os.X_OK):
+            return str(path)
+        target_dir = Path(tempfile.gettempdir()) / "downldr-bin"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target = target_dir / path.name
+        if target.is_file() and target.stat().st_size == path.stat().st_size:
+            if not os.access(target, os.X_OK):
+                target.chmod(0o755)
+            return str(target)
+        temp_target = target_dir / f".{path.name}.{uuid.uuid4().hex}.tmp"
+        shutil.copy2(path, temp_target)
+        temp_target.chmod(0o755)
+        os.replace(temp_target, target)
+        return str(target)
+    except OSError:
+        logger.warning("Could not make %s executable", path, exc_info=True)
+        return None
+
+
+@lru_cache(maxsize=1)
+def _resolve_ffmpeg() -> str | None:
+    candidates: list[Path] = []
+    try:
+        import imageio_ffmpeg
+
+        bundled = imageio_ffmpeg.get_ffmpeg_exe()
+        if bundled:
+            candidates.append(Path(bundled))
+    except Exception:
+        logger.debug("Bundled ffmpeg lookup failed", exc_info=True)
+
+    system = shutil.which("ffmpeg")
+    if system:
+        candidates.append(Path(system))
+
+    for candidate in candidates:
+        executable = _ensure_executable(candidate)
+        if executable is not None:
+            return executable
+    return None
+
+
+@lru_cache(maxsize=1)
+def _resolve_js_runtime_args() -> tuple[str, ...]:
+    # yt-dlp enables Deno by default. Fall back to a known-compatible bundled
+    # QuickJS build, then to system runtimes, so JS challenges can still be
+    # solved on Vercel where only the bundled binary is available.
+    if shutil.which("deno") is not None:
+        return ()
+
+    if (
+        sys.platform.startswith("linux")
+        and platform.machine().lower() in {"x86_64", "amd64"}
+        and _BUNDLED_QJS.is_file()
+    ):
+        qjs = _ensure_executable(_BUNDLED_QJS)
+        if qjs is not None:
+            return ("--js-runtimes", f"quickjs:{qjs}")
+
+    for runtime in ("node", "bun", "quickjs"):
+        if shutil.which(runtime) is not None:
+            return ("--js-runtimes", runtime)
+    return ()
 
 
 def download_video(raw_url: str, downloads_root: Path) -> PreparedDownload:
@@ -78,7 +152,9 @@ def download_video(raw_url: str, downloads_root: Path) -> PreparedDownload:
 
 def _run_ytdlp(url: str, job_dir: Path) -> None:
     height = settings.max_height
-    if shutil.which("ffmpeg"):
+    ffmpeg = _resolve_ffmpeg()
+    ffmpeg_args = ["--ffmpeg-location", ffmpeg] if ffmpeg else []
+    if ffmpeg:
         # Prefer MP4 up to the configured height so downloads stay fast and
         # reasonably sized instead of grabbing 4K streams.
         format_selector = (
@@ -96,14 +172,7 @@ def _run_ytdlp(url: str, job_dir: Path) -> None:
     else:
         format_args = ["--format", f"b[ext=mp4][height<={height}]/b[height<={height}]/b"]
 
-    # yt-dlp enables Deno by default; fall back to another installed JS runtime
-    # when Deno is missing so YouTube's JS challenges can still be solved.
-    js_args: list[str] = []
-    if shutil.which("deno") is None:
-        for runtime in ("node", "bun", "quickjs"):
-            if shutil.which(runtime) is not None:
-                js_args = ["--js-runtimes", runtime]
-                break
+    js_args = list(_resolve_js_runtime_args())
 
     cookies_args: list[str] = []
     if settings.cookies_file is not None:
@@ -134,6 +203,7 @@ def _run_ytdlp(url: str, job_dir: Path) -> None:
         f"{settings.max_filesize_mb}M",
         "--output",
         str(job_dir / "%(title)s [%(id)s].%(ext)s"),
+        *ffmpeg_args,
         *format_args,
         *js_args,
         *cookies_args,

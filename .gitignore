@@ -11,6 +11,9 @@ venv/
 # Local runtime data (temporary downloads)
 data/
 
+# Vercel
+.vercel/
+
 # Environment files
 .env
 .env.*

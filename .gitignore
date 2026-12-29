@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Local runtime data (temporary downloads)
+data/
+
+# Environment files
+.env
+.env.*
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+./instruction/
+TODO.md

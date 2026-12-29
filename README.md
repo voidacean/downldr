@@ -99,7 +99,7 @@ All settings are optional environment variables:
 | `DOWNLDR_DOWNLOAD_TTL_SECONDS` | `900` | Lifetime of a temporary download link |
 | `DOWNLDR_MAX_FILESIZE_MB` | `250` | Maximum video size passed to yt-dlp (also enforced after download) |
 | `DOWNLDR_MAX_HEIGHT` | `720` | Preferred maximum video height in pixels |
-| `DOWNLDR_DOWNLOAD_TIMEOUT_SECONDS` | `180` | Hard timeout for each yt-dlp run |
+| `DOWNLDR_DOWNLOAD_TIMEOUT_SECONDS` | `180` | Hard timeout for each yt-dlp run (3 minutes) |
 | `DOWNLDR_MAX_CONCURRENT_DOWNLOADS` | `3` | Concurrent downloads allowed |
 | `DOWNLDR_QUEUE_TIMEOUT_SECONDS` | `15` | How long a request waits for a free download slot before `503` |
 | `DOWNLDR_CLEANUP_INTERVAL_SECONDS` | `60` | How often expired downloads are swept |

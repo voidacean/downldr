@@ -78,6 +78,14 @@ def _resolve_blob_access() -> str:
     return raw if raw in {"private", "public"} else "private"
 
 
+def _resolve_site_url() -> str | None:
+    for name in ("DOWNLDR_SITE_URL", "VERCEL_PROJECT_PRODUCTION_URL"):
+        raw = os.getenv(name)
+        if raw is not None and raw.strip():
+            return raw.strip()
+    return None
+
+
 _IS_VERCEL = _is_vercel()
 
 
@@ -100,13 +108,14 @@ class Settings:
     blob_access: str
     signing_secret: str | None
     cron_secret: str | None
+    site_url: str | None
 
 
 settings = Settings(
     data_dir=_resolve_data_dir(is_vercel=_IS_VERCEL),
     download_ttl_seconds=_env_int("DOWNLDR_DOWNLOAD_TTL_SECONDS", 900),
     max_filesize_mb=_env_int("DOWNLDR_MAX_FILESIZE_MB", 250),
-    max_height=_env_int("DOWNLDR_MAX_HEIGHT", 720, minimum=144),
+    max_height=_env_int("DOWNLDR_MAX_HEIGHT", 1080, minimum=144),
     download_timeout_seconds=_env_int("DOWNLDR_DOWNLOAD_TIMEOUT_SECONDS", 180),
     max_concurrent_downloads=_env_int("DOWNLDR_MAX_CONCURRENT_DOWNLOADS", 3),
     queue_timeout_seconds=_env_int("DOWNLDR_QUEUE_TIMEOUT_SECONDS", 15),
@@ -120,4 +129,5 @@ settings = Settings(
     blob_access=_resolve_blob_access(),
     signing_secret=_env_str("DOWNLDR_SIGNING_SECRET"),
     cron_secret=_env_str("CRON_SECRET"),
+    site_url=_resolve_site_url(),
 )

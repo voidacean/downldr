@@ -2,16 +2,25 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import html
+import json
 import logging
-import shutil
 import time
-import uuid
 from contextlib import asynccontextmanager, suppress
+from dataclasses import replace
 from datetime import datetime, timezone
-from urllib.parse import quote
+from typing import Any
+from urllib.parse import quote, urlsplit
+from xml.sax.saxutils import escape as xml_escape
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.background import BackgroundTask
@@ -23,12 +32,25 @@ from .blob_storage import (
     cleanup_expired_downloads as cleanup_expired_blobs,
     delete_download as delete_blob_download,
     open_download as open_blob_download,
-    pathname_for_download,
-    upload_download as upload_blob_download,
 )
 from .config import STATIC_DIR, settings
-from .downloader import DownloadError, download_video
+from .jobs import (
+    JOB_ERROR,
+    TERMINAL_STATUSES,
+    create_job_store,
+    is_valid_job_id,
+    job_max_runtime_seconds,
+    public_job,
+)
+from .qualities import (
+    QualityError,
+    available_qualities,
+    default_quality,
+    resolve_quality,
+)
 from .ratelimit import SlidingWindowRateLimiter
+from .runner import new_job_record, run_download_job, schedule_background
+from .security import URLValidationError, validate_url
 from .store import DownloadStore
 from .tokens import DownloadToken, TokenError, TokenExpired, sign_token, verify_token
 
@@ -41,8 +63,10 @@ logger = logging.getLogger("downldr")
 MAX_REQUEST_BODY_BYTES = 16 * 1024
 USE_BLOB_STORAGE = settings.storage_backend == "blob"
 NOT_FOUND_DETAIL = "That download link is invalid or has expired."
+JOB_NOT_FOUND_DETAIL = "That download job is invalid or has expired."
 
 store = DownloadStore(settings.data_dir / "downloads")
+job_store = create_job_store(settings.storage_backend)
 download_slots = asyncio.Semaphore(settings.max_concurrent_downloads)
 rate_limiter = SlidingWindowRateLimiter(
     limit=settings.rate_limit_requests,
@@ -52,14 +76,7 @@ rate_limiter = SlidingWindowRateLimiter(
 
 class DownloadRequest(BaseModel):
     url: str = ""
-
-
-class DownloadResponse(BaseModel):
-    filename: str
-    size_bytes: int
-    download_url: str
-    expires_in_seconds: int
-    expires_at: str
+    quality: str = ""
 
 
 def _client_ip(request: Request) -> str:
@@ -103,11 +120,80 @@ def _content_disposition(filename: str) -> str:
     return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"
 
 
+def _site_url(request: Request) -> str:
+    fallback = str(request.base_url).rstrip("/")
+    candidate = (settings.site_url or fallback).strip()
+    if not candidate:
+        return fallback
+    if "://" not in candidate:
+        candidate = f"https://{candidate}"
+    candidate = candidate.rstrip("/")
+    parts = urlsplit(candidate)
+    try:
+        parts.port
+    except ValueError:
+        return fallback
+    invalid = (
+        parts.scheme.lower() not in {"http", "https"}
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path not in {"", "/"}
+        or bool(parts.query)
+        or bool(parts.fragment)
+        or any(char in candidate for char in '<>" \t\r\n')
+        or any(ord(char) < 32 for char in candidate)
+    )
+    if invalid:
+        return fallback
+    return f"{parts.scheme.lower()}://{parts.netloc}"
+
+
+def _render_quality_options() -> str:
+    default_value = default_quality()
+    options: list[str] = []
+    for quality in available_qualities():
+        value = html.escape(quality.value, quote=True)
+        label = html.escape(quality.label, quote=True)
+        checked = " checked" if quality.value == default_value else ""
+        options.append(
+            '<label class="quality-option">'
+            f'<input type="radio" name="quality" value="{value}"{checked}>'
+            f"<span>{label}</span>"
+            "</label>"
+        )
+    return "\n            ".join(options)
+
+
+def _render_hint() -> str:
+    text = (
+        f"Links expire after {_humanize_seconds(settings.download_ttl_seconds)}. "
+        f"Downloads time out after {_humanize_seconds(settings.download_timeout_seconds)} "
+        f"and files over {settings.max_filesize_mb} MB are rejected. "
+        "Only download content you have the right to save."
+    )
+    return html.escape(text)
+
+
+def _render_index(site_url: str) -> str:
+    template = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    canonical = html.escape(f"{site_url}/", quote=True)
+    json_url = json.dumps(f"{site_url}/")[1:-1].replace("<", "\\u003c")
+    return (
+        template.replace("__CANONICAL_URL__", canonical)
+        .replace("__JSONLD_URL__", json_url)
+        .replace("__QUALITY_OPTIONS__", _render_quality_options())
+        .replace("__MAX_WAIT_SECONDS__", str(int(job_max_runtime_seconds())))
+        .replace("__HINT_TEXT__", _render_hint())
+    )
+
+
 async def _cleanup_loop() -> None:
     while True:
         await asyncio.sleep(settings.cleanup_interval_seconds)
         try:
             await asyncio.to_thread(store.cleanup_expired)
+            await job_store.cleanup()
         except Exception:
             logger.exception("Cleanup pass failed")
 
@@ -140,7 +226,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(
     title="downldr",
     description="Paste a video URL and get a temporary download link.",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
 )
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
@@ -148,7 +234,10 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 @app.middleware("http")
 async def reject_oversized_requests(request: Request, call_next):
-    if request.method == "POST" and request.url.path == "/api/download":
+    if request.method == "POST" and request.url.path in {
+        "/api/download",
+        "/api/downloads",
+    }:
         content_length = request.headers.get("content-length")
         if content_length is not None:
             try:
@@ -163,15 +252,57 @@ async def reject_oversized_requests(request: Request, call_next):
                     status_code=413,
                     content={"detail": "Request body is too large."},
                 )
-    return await call_next(request)
+    response = await call_next(request)
+    path = request.url.path
+    if path.startswith("/api/") or path == "/static/index.html":
+        response.headers.setdefault("X-Robots-Tag", "noindex, nofollow")
+    return response
 
 
 @app.get("/", include_in_schema=False)
-async def index() -> FileResponse:
-    return FileResponse(
-        STATIC_DIR / "index.html",
-        media_type="text/html",
+async def index(request: Request) -> HTMLResponse:
+    return HTMLResponse(
+        _render_index(_site_url(request)),
         headers={"Cache-Control": "no-cache"},
+    )
+
+
+@app.get("/robots.txt", include_in_schema=False)
+async def robots_txt(request: Request) -> PlainTextResponse:
+    site_url = _site_url(request)
+    body = (
+        "User-agent: *\n"
+        "Allow: /\n"
+        "Disallow: /api/\n"
+        "Disallow: /docs\n"
+        "Disallow: /redoc\n"
+        "Disallow: /openapi.json\n"
+        "\n"
+        f"Sitemap: {site_url}/sitemap.xml\n"
+    )
+    return PlainTextResponse(
+        body,
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
+@app.get("/sitemap.xml", include_in_schema=False)
+async def sitemap_xml(request: Request) -> Response:
+    loc = xml_escape(f"{_site_url(request)}/")
+    body = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+        "  <url>\n"
+        f"    <loc>{loc}</loc>\n"
+        "    <changefreq>weekly</changefreq>\n"
+        "    <priority>1.0</priority>\n"
+        "  </url>\n"
+        "</urlset>\n"
+    )
+    return Response(
+        body,
+        media_type="application/xml",
+        headers={"Cache-Control": "public, max-age=3600"},
     )
 
 
@@ -180,8 +311,7 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/api/download", response_model=DownloadResponse)
-async def create_download(payload: DownloadRequest, request: Request) -> DownloadResponse:
+async def _create_job(payload: DownloadRequest, request: Request) -> JSONResponse:
     allowed, retry_after = rate_limiter.allow(_client_ip(request))
     if not allowed:
         raise HTTPException(
@@ -201,83 +331,121 @@ async def create_download(payload: DownloadRequest, request: Request) -> Downloa
             raise HTTPException(status_code=503, detail=exc.message) from exc
 
     try:
-        await asyncio.wait_for(
-            download_slots.acquire(),
-            timeout=settings.queue_timeout_seconds,
-        )
-    except asyncio.TimeoutError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="The server is busy right now. Try again in a moment.",
-            headers={"Retry-After": "10"},
-        ) from exc
+        quality = resolve_quality(payload.quality)
+    except QualityError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
-        try:
-            prepared = await asyncio.to_thread(download_video, payload.url, store.root)
-        except DownloadError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-        except Exception as exc:
-            logger.exception("Unexpected error while preparing download")
-            raise HTTPException(
-                status_code=500,
-                detail="Something went wrong while preparing that video.",
-            ) from exc
-    finally:
-        download_slots.release()
+        url = await asyncio.to_thread(validate_url, payload.url)
+    except URLValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    if USE_BLOB_STORAGE:
-        assert signing_key is not None
-        expires_at = int(time.time()) + settings.download_ttl_seconds
-        pathname = pathname_for_download(
-            expires_at,
-            uuid.uuid4().hex,
-            prepared.filename,
+    record = new_job_record(quality=quality.value)
+    try:
+        await job_store.create(record)
+    except StorageError as exc:
+        raise HTTPException(status_code=503, detail=exc.message) from exc
+
+    scheduled = schedule_background(
+        run_download_job(
+            job_id=record.id,
+            url=url,
+            quality=quality,
+            job_store=job_store,
+            downloads_root=store.root,
+            download_slots=download_slots,
+            local_store=store,
+            use_blob=USE_BLOB_STORAGE,
+            signing_key=signing_key,
         )
+    )
+    if not scheduled:
+        message = "Couldn't start that download right now. Try again in a moment."
         try:
-            await upload_blob_download(
-                prepared.path,
-                pathname,
-                media_type=prepared.media_type,
-                size_bytes=prepared.size_bytes,
+            await job_store.update(
+                record.id,
+                status=JOB_ERROR,
+                message=message,
+                error={"status": 503, "detail": message},
+                updated_at=time.time(),
             )
-        except StorageError as exc:
-            raise HTTPException(status_code=503, detail=exc.message) from exc
-        finally:
-            await asyncio.to_thread(shutil.rmtree, prepared.job_dir, ignore_errors=True)
+        except StorageError:
+            logger.warning("Could not mark unscheduled job as error", exc_info=True)
+        raise HTTPException(status_code=503, detail=message)
 
-        token = sign_token(
-            DownloadToken(
-                pathname=pathname,
-                filename=prepared.filename,
-                media_type=prepared.media_type,
-                size_bytes=prepared.size_bytes,
-                expires_at=expires_at,
-            ),
-            signing_key,
-        )
-        return DownloadResponse(
-            filename=prepared.filename,
-            size_bytes=prepared.size_bytes,
-            download_url=f"/api/files/{token}",
-            expires_in_seconds=settings.download_ttl_seconds,
-            expires_at=datetime.fromtimestamp(expires_at, tz=timezone.utc).isoformat(),
-        )
+    return JSONResponse(
+        status_code=202,
+        content=public_job(record),
+        headers={
+            "Cache-Control": "no-store",
+            "Location": f"/api/downloads/{record.id}",
+        },
+    )
 
-    record = store.register(
-        path=prepared.path,
-        job_dir=prepared.job_dir,
-        filename=prepared.filename,
-        media_type=prepared.media_type,
-        size_bytes=prepared.size_bytes,
-    )
-    return DownloadResponse(
-        filename=record.filename,
-        size_bytes=record.size_bytes,
-        download_url=f"/api/files/{record.token}",
-        expires_in_seconds=settings.download_ttl_seconds,
-        expires_at=datetime.fromtimestamp(record.expires_at, tz=timezone.utc).isoformat(),
-    )
+
+@app.post("/api/downloads", status_code=202)
+async def create_download_job(
+    payload: DownloadRequest, request: Request
+) -> JSONResponse:
+    return await _create_job(payload, request)
+
+
+@app.post("/api/download", status_code=202, include_in_schema=False)
+async def create_download_alias(
+    payload: DownloadRequest, request: Request
+) -> JSONResponse:
+    """Backwards-compatible route that now starts an asynchronous job."""
+    return await _create_job(payload, request)
+
+
+@app.get("/api/downloads/{job_id}")
+async def get_download_job(job_id: str, response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    if not is_valid_job_id(job_id):
+        raise HTTPException(status_code=404, detail=JOB_NOT_FOUND_DETAIL)
+    try:
+        record = await job_store.get(job_id)
+    except StorageError as exc:
+        raise HTTPException(status_code=503, detail=exc.message) from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail=JOB_NOT_FOUND_DETAIL)
+
+    if (
+        record.status not in TERMINAL_STATUSES
+        and time.time() - record.created_at > job_max_runtime_seconds()
+    ):
+        message = (
+            "That download took too long, so it was cancelled. Try a shorter video."
+        )
+        changes = {
+            "status": JOB_ERROR,
+            "message": message,
+            "error": {"status": 504, "detail": message},
+            "progress": None,
+            "updated_at": time.time(),
+        }
+        try:
+            updated = await job_store.update(job_id, **changes)
+            record = updated or replace(record, **changes)
+        except StorageError:
+            logger.warning("Could not mark stale job %s as error", job_id, exc_info=True)
+            record = replace(record, **changes)
+
+    return public_job(record)
+
+
+@app.post("/api/downloads/{job_id}/cancel")
+async def cancel_download_job(job_id: str, response: Response) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
+    if not is_valid_job_id(job_id):
+        raise HTTPException(status_code=404, detail=JOB_NOT_FOUND_DETAIL)
+    try:
+        record = await job_store.request_cancel(job_id)
+    except StorageError as exc:
+        raise HTTPException(status_code=503, detail=exc.message) from exc
+    if record is None:
+        raise HTTPException(status_code=404, detail=JOB_NOT_FOUND_DETAIL)
+    return public_job(record)
 
 
 async def _get_blob_file(token: str) -> Response:
@@ -359,10 +527,17 @@ async def cron_cleanup(request: Request) -> dict[str, object]:
     if USE_BLOB_STORAGE:
         try:
             deleted = await cleanup_expired_blobs()
+            jobs_deleted = await job_store.cleanup()
         except StorageError as exc:
             raise HTTPException(status_code=503, detail=exc.message) from exc
-        return {"ok": True, "deleted": deleted}
+        return {"ok": True, "deleted": deleted, "jobs_deleted": jobs_deleted}
 
     deleted = await asyncio.to_thread(store.cleanup_expired)
     orphaned = await asyncio.to_thread(store.cleanup_orphans)
-    return {"ok": True, "deleted": deleted, "orphaned": orphaned}
+    jobs_deleted = await job_store.cleanup()
+    return {
+        "ok": True,
+        "deleted": deleted,
+        "orphaned": orphaned,
+        "jobs_deleted": jobs_deleted,
+    }

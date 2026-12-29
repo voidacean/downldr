@@ -3,10 +3,34 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Paste a video link and download it. Works with YouTube, X, Facebook, and thousands of other sites.">
+  <title>downldr — paste a video link, keep the video</title>
+  <meta name="description" content="Paste a video link and download it. Free online video downloader for YouTube, X, Facebook, and thousands of other sites. No account needed.">
+  <meta name="robots" content="index, follow">
   <meta name="color-scheme" content="dark light">
-  <title>downldr — paste a link, keep the video</title>
+  <meta name="theme-color" content="#000000">
+  <link rel="canonical" href="__CANONICAL_URL__">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="downldr">
+  <meta property="og:title" content="downldr — paste a video link, keep the video">
+  <meta property="og:description" content="Paste a video link and download it. Free online video downloader for YouTube, X, Facebook, and thousands of other sites. No account needed.">
+  <meta property="og:url" content="__CANONICAL_URL__">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="downldr — paste a video link, keep the video">
+  <meta name="twitter:description" content="Paste a video link and download it. Free online video downloader for YouTube, X, Facebook, and thousands of other sites. No account needed.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23000'/%3E%3Cpath d='M32 14v24m0 0L22 28m10 10 10-10M18 50h28' stroke='%23fff' stroke-width='6' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "WebApplication",
+      "name": "downldr",
+      "url": "__JSONLD_URL__",
+      "description": "Paste a video link and download it. Free online video downloader for YouTube, X, Facebook, and thousands of other sites.",
+      "applicationCategory": "MultimediaApplication",
+      "operatingSystem": "Any",
+      "browserRequirements": "Requires JavaScript",
+      "isAccessibleForFree": true
+    }
+  </script>
   <script>
     (function () {
       var theme = null;
@@ -58,7 +82,7 @@
         <p class="noscript-note">JavaScript is required to submit a link.</p>
       </noscript>
 
-      <form id="download-form" class="download-form" novalidate>
+      <form id="download-form" class="download-form" data-max-wait-seconds="__MAX_WAIT_SECONDS__" novalidate>
         <label class="sr-only" for="url-input">Video URL</label>
         <div class="input-row">
           <input
@@ -75,19 +99,70 @@
           >
           <button id="submit-button" class="btn btn--primary" type="submit">
             <span class="btn-label">Download</span>
+            <span id="btn-timer" class="btn-timer" aria-hidden="true" hidden></span>
             <span class="spinner" aria-hidden="true"></span>
           </button>
+        </div>
+
+        <div class="form-options">
+          <div class="quality-picker" role="radiogroup" aria-labelledby="quality-label">
+            <span id="quality-label" class="option-label">Quality</span>
+            <div class="quality-options">
+              __QUALITY_OPTIONS__
+            </div>
+          </div>
+
+          <label class="auto-download">
+            <input id="auto-download" type="checkbox" checked>
+            <span>Auto-download when ready</span>
+          </label>
         </div>
       </form>
 
       <div id="feedback" class="feedback" aria-live="polite"></div>
 
-      <p id="form-hint" class="hint">Links expire after 3 minutes. Only download content you have the right to save.</p>
+      <p id="form-hint" class="hint">__HINT_TEXT__</p>
     </main>
 
     <footer class="footer">
-      <span>downldr · powered by yt-dlp</span>
-      <a href="/docs">API docs</a>
+      <div class="footer-meta">
+        <span>downldr · powered by yt-dlp</span>
+        <a href="/docs">API docs</a>
+      </div>
+
+      <details class="footer-sites">
+        <summary>Supported sites</summary>
+        <div class="footer-sites-body">
+          <ul class="site-list">
+            <li>YouTube</li>
+            <li>X (Twitter)</li>
+            <li>Facebook</li>
+            <li>Instagram</li>
+            <li>TikTok</li>
+            <li>Reddit</li>
+            <li>Vimeo</li>
+            <li>Twitch</li>
+            <li>SoundCloud</li>
+            <li>Dailymotion</li>
+            <li>Pinterest</li>
+            <li>LinkedIn</li>
+            <li>Tumblr</li>
+            <li>Streamable</li>
+            <li>Imgur</li>
+            <li>Bandcamp</li>
+            <li>Bilibili</li>
+            <li>Bluesky</li>
+            <li>Snapchat</li>
+            <li>Rumble</li>
+            <li>VK</li>
+            <li>PeerTube</li>
+          </ul>
+          <p class="site-note">
+            …and thousands more through
+            <a href="https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md" target="_blank" rel="noopener noreferrer">yt-dlp’s full list</a>.
+          </p>
+        </div>
+      </details>
     </footer>
   </div>
 
